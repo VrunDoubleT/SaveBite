@@ -753,7 +753,7 @@ public sealed class FlashDealService : IFlashDealService
                     throw AppException.BadRequest($"Deal price ({reqVariant.DealPrice}) must be less than original price ({productVariant.OriginalPrice}).");
                 }
                 var discountPercent = Math.Round(((productVariant.OriginalPrice - reqVariant.DealPrice) / productVariant.OriginalPrice) * 100, 2);
-                deal.Variants.Add(new FlashDealVariant
+                var newVariant = new FlashDealVariant
                 {
                     Id = Guid.NewGuid(),
                     FlashDealId = deal.Id,
@@ -767,7 +767,11 @@ public sealed class FlashDealService : IFlashDealService
                     Status = reqVariant.Status,
                     CreatedAt = now,
                     UpdatedAt = now
-                });
+                };
+                // Explicitly insert entities with assigned IDs; collection discovery can
+                // otherwise mark generated-key entities as Modified instead of Added.
+                deal.Variants.Add(newVariant);
+                _db.FlashDealVariants.Add(newVariant);
             }
         }
         await _dealRepository.UpdateAsync(deal, cancellationToken);

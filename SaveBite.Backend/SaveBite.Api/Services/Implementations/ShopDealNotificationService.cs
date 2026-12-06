@@ -1,23 +1,16 @@
-using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using SaveBite.Backend.Caching;
 using SaveBite.Backend.Constants;
 using SaveBite.Backend.Data;
-using SaveBite.Backend.Helpers;
 using SaveBite.Backend.Messaging.Events;
 using SaveBite.Backend.Models.DTOs;
-using SaveBite.Backend.Models.Entities;
 using SaveBite.Backend.Models.Enums;
-using SaveBite.Backend.Models.Requests;
 using SaveBite.Backend.Services.Interfaces;
-using StackExchange.Redis;
 
 namespace SaveBite.Backend.Services.Implementations;
 
 public sealed class ShopDealNotificationService(
     AppDbContext db,
     INotificationService notifications,
-    IConnectionMultiplexer redis,
     TimeProvider clock,
     ILogger<ShopDealNotificationService> logger)
 {
@@ -30,7 +23,6 @@ public sealed class ShopDealNotificationService(
         var deal = await db.FlashDeals.AsNoTracking()
             .Include(d => d.Shop)
             .Include(d => d.Product)
-                .ThenInclude(p => p.Category)
             .SingleOrDefaultAsync(d => d.Id == data.FlashDealId && d.ShopId == data.ShopId, ct);
 
         // A delayed/replayed event must not advertise an unavailable deal.
@@ -58,63 +50,15 @@ public sealed class ShopDealNotificationService(
         var notificationBody = NotificationMessages.DealsAndProducts.FlashDealAvailableBody(deal.Product.Name);
         var actionUrl = NotificationActionUrls.FlashDeal(deal.Id);
 
-        // Only notify shop followers who have deal notifications enabled
-        var candidateFollowers = await db.ShopFollows.AsNoTracking()
-            .Where(f => f.ShopId == data.ShopId && f.NotificationStatus == ShopNotificationStatus.Enabled
-                && f.FollowedAt <= data.OpenedAt
-                && f.Customer.Role != UserRole.Admin && f.Customer.Status == UserStatus.Active
-                && f.Customer.CustomerStatus == CustomerStatus.Active)
-            .Select(f => f.CustomerId)
-            .Distinct()
-            .ToListAsync(ct);
-
-        if (candidateFollowers.Count > 0)
-        {
-            var redisDb = redis.GetDatabase();
-            var dealCategory = deal.Product?.Category?.Name ?? "";
-            var cleanDealCat = VietnameseTextHelper.RemoveDiacritics(dealCategory);
-            var validFollowerIds = new List<Guid>();
-
-            foreach (var fId in candidateFollowers)
-            {
-                var filterJson = await redisDb.StringGetAsync(RedisKeys.UserSearchFilter(fId));
-                if (!filterJson.IsNullOrEmpty)
-                {
-                    try
-                    {
-                        var filter = JsonSerializer.Deserialize<SaveSearchFilterRequest>(filterJson.ToString());
-                        if (filter != null && !string.IsNullOrWhiteSpace(filter.Category) && !string.IsNullOrWhiteSpace(dealCategory))
-                        {
-                            var rawCats = filter.Category.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                                .Select(c => c.ToLowerInvariant()).ToArray();
-                            var cleanCats = filter.Category.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                                .Select(c => VietnameseTextHelper.RemoveDiacritics(c)).ToArray();
-
-                            if (rawCats.Length > 0 && !rawCats.Contains(dealCategory.ToLowerInvariant()) && !cleanCats.Contains(cleanDealCat))
-                            {
-                                continue;
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-                validFollowerIds.Add(fId);
-            }
-
-            if (validFollowerIds.Count > 0)
-            {
-                await notifications.SendAsync(
-                    NotificationTarget.Users(validFollowerIds),
-                    new CreateNotificationCommand(
-                        NotificationType.FlashDealAvailable,
-                        notificationTitle,
-                        notificationBody,
-                        actionUrl,
-                        $"flash-deal-opened:{deal.Id}"),
-                    ct);
-            }
-        }
+        // Following a shop is an explicit subscription, independent of search filters.
+        await notifications.SendAsync(
+            NotificationTarget.ShopFollowers(data.ShopId, data.OpenedAt),
+            new CreateNotificationCommand(
+                NotificationType.FlashDealAvailable,
+                notificationTitle,
+                notificationBody,
+                actionUrl,
+                $"flash-deal-opened:{deal.Id}"),
+            ct);
     }
 }
